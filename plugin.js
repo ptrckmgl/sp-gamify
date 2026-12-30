@@ -72,6 +72,35 @@
     return Math.round((Date.UTC(ay, am - 1, ad) - Date.UTC(by, bm - 1, bd)) / 86400000);
   }
 
+  function taskDueInfo(task, day, nowMs) {
+    const offset = day.startOfNextDayDiffMs || 0;
+    let plannedDay = null;
+    if (task.dueWithTime) {
+      plannedDay = localDateStr(new Date(task.dueWithTime - offset));
+    } else if (task.dueDay) {
+      plannedDay = task.dueDay;
+    }
+
+    let deadlineDay = null;
+    let deadlineOverdue = false;
+    if (task.deadlineWithTime) {
+      deadlineDay = localDateStr(new Date(task.deadlineWithTime - offset));
+      deadlineOverdue = task.deadlineWithTime < nowMs;
+    } else if (task.deadlineDay) {
+      deadlineDay = task.deadlineDay;
+      deadlineOverdue = task.deadlineDay < day.todayStr;
+    }
+
+    const plannedOverdue = !!(plannedDay && plannedDay < day.todayStr);
+    return {
+      hasDue: !!(plannedDay || deadlineDay),
+      plannedDay,
+      plannedOverdue,
+      deadlineDay,
+      deadlineOverdue,
+    };
+  }
+
   function levelFromXp(xp) {
     let level = 1;
     while (50 * (level + 1) * level <= xp) level++;
@@ -360,15 +389,13 @@
         }
       }
 
-      let onTime = false;
-      if (task.dueWithTime) onTime = Date.now() <= task.dueWithTime;
-      else if (task.dueDay) onTime = day.todayStr <= task.dueDay;
-      if (onTime && !s.penalized[taskId]) {
+      const nowMs = Date.now();
+      const due = taskDueInfo(task, day, nowMs);
+      if (due.hasDue && !due.plannedOverdue && !due.deadlineOverdue && !s.penalized[taskId]) {
         xp += XP.BEFORE_DUE;
         parts.push('before due');
       }
 
-      const nowMs = Date.now();
       const comboCount = s.combo && nowMs - s.combo.lastAt <= COMBO_WINDOW_MS ? s.combo.count + 1 : 1;
       s.combo = { count: comboCount, lastAt: nowMs };
       if (comboCount >= COMBO_START) {
@@ -771,17 +798,11 @@
 
       for (const t of tasks) {
         if (t.isDone || s.penalized[t.id]) continue;
-        let dueDay = null;
-        let overdue = false;
-        if (t.dueWithTime) {
-          dueDay = localDateStr(new Date(t.dueWithTime - d.startOfNextDayDiffMs));
-          overdue = t.dueWithTime < now;
-        } else if (t.dueDay) {
-          dueDay = t.dueDay;
-          overdue = t.dueDay < today;
-        }
+        const due = taskDueInfo(t, d, now);
         // Tasks that were already overdue before the plugin was installed are skipped
-        if (!overdue || dueDay < s.createdDay) continue;
+        const plannedMissed = due.plannedOverdue && due.plannedDay >= s.createdDay;
+        const deadlineMissed = due.deadlineOverdue && due.deadlineDay >= s.createdDay;
+        if (!plannedMissed && !deadlineMissed) continue;
         s.penalized[t.id] = today;
         count++;
       }
