@@ -56,10 +56,18 @@
   .wcol.today .wday { color: var(--g-fg); font-weight: 600; }
   .quest { padding: 8px 0; border-top: 1px solid var(--g-track); }
   .quest:first-child { border-top: none; }
-  .quest .row .icon { width: 18px; height: 18px; margin: 0 6px 0 0; vertical-align: -4px; color: var(--g-muted); }
+  .quest .qleft { display: flex; align-items: center; gap: 6px; min-width: 0; }
+  .quest .qmeta { white-space: nowrap; flex-shrink: 0; }
+  .quest .qtext { display: block; margin-top: 4px; }
+  .quest .row .icon { width: 16px; height: 16px; margin: 0; flex-shrink: 0; color: var(--g-muted); }
   .quest.done .row .icon { color: var(--g-good); }
   .quest.done .qtext { color: var(--g-muted); text-decoration: line-through; }
   .quest .bar { height: 6px; margin: 6px 0 0; }
+  .qtier { font-size: 10px; text-transform: uppercase; letter-spacing: .04em; padding: 1px 5px; border-radius: 4px; border: 1px solid var(--g-track); color: var(--g-muted); line-height: 1.3; }
+  .qtier.easy { color: var(--g-good); border-color: color-mix(in srgb, var(--g-good) 45%, transparent); }
+  .qtier.core { color: var(--g-accent); border-color: color-mix(in srgb, var(--g-accent) 45%, transparent); }
+  .qtier.stretch { color: var(--g-accent); background: color-mix(in srgb, var(--g-accent) 14%, transparent); border-color: color-mix(in srgb, var(--g-accent) 55%, transparent); font-weight: 600; }
+  .quest.done .qtier { opacity: .6; }
   .combo { display: none; align-items: center; gap: 4px; margin-top: 6px; color: var(--g-accent); font-weight: 600; font-size: 13px; }
   .combo.on { display: flex; }
   .combo .icon { width: 16px; height: 16px; margin: 0; }
@@ -184,10 +192,10 @@
       <li>+15 XP when finished within estimate</li>
       <li>+10 XP when finished before the due date</li>
       <li>Habit done today +10 XP, +20 bonus every 7-day habit streak</li>
-      <li>−10 XP per overdue task and per missed habit day</li>
+      <li>−10 XP per overdue task, −5 XP per missed habit day</li>
       <li>Main streak grows each day you reach your goal; habit streaks grow each day you do the habit</li>
       <li>Finish tasks within 30 min of each other: combo bonus from the 3rd task (+5, +10, +15, max +20)</li>
-      <li>Daily quests: +15 XP each, +15 more when all three are done</li>
+      <li>Daily quests: 3 adaptive quests each day (+10 / +15 / +25 XP), plus +15 XP when all three are done</li>
       <li>A streak freeze covers a missed day. Earn one every 7 streak days (hold up to 2)</li>
       <li>Unchecking a task or habit takes its XP back</li>
     </ul>
@@ -275,6 +283,15 @@
       if (v) ms += v;
     }
     return Math.floor(ms / 60000);
+  }
+  function maxTaskMinutesOn(tasks, dayStr) {
+    let maxMs = 0;
+    for (const t of tasks) {
+      if (t.subTaskIds && t.subTaskIds.length) continue;
+      const v = t.timeSpentOnDay && t.timeSpentOnDay[dayStr];
+      if (v && v > maxMs) maxMs = v;
+    }
+    return Math.floor(maxMs / 60000);
   }
 
   function setTheme() {
@@ -403,19 +420,32 @@
       : 'Tap a badge to see how to earn it.';
   }
 
+  const TIER_LABELS = { easy: 'Easy', core: 'Core', stretch: 'Stretch' };
   function questText(q) {
-    if (q.type === 'tasks') return 'Finish ' + q.target + ' tasks';
+    if (q.type === 'tasks') return 'Finish ' + q.target + (q.target === 1 ? ' task' : ' tasks');
     if (q.type === 'minutes') return 'Track ' + q.target + ' minutes';
     if (q.type === 'habits') return 'Complete ' + q.target + (q.target === 1 ? ' habit' : ' habits');
+    if (q.type === 'subtasks') return 'Finish ' + q.target + (q.target === 1 ? ' subtask' : ' subtasks');
+    if (q.type === 'overdue') return 'Clear ' + q.target + (q.target === 1 ? ' overdue task' : ' overdue tasks');
+    if (q.type === 'due_today') return 'Finish ' + q.target + (q.target === 1 ? ' task due today' : ' tasks due today');
+    if (q.type === 'estimate') return 'Finish ' + q.target + (q.target === 1 ? ' task within estimate' : ' tasks within estimate');
+    if (q.type === 'focus') return 'Track ' + q.target + ' min on one task';
+    if (q.type === 'combo') return 'Hit a ' + q.target + 'x task combo';
     return 'Finish a task before noon';
   }
-  function questProgress(q, day, minutes) {
+  function questProgress(q, day, minutes, maxTaskMinutes) {
     if (q.type === 'tasks') return day.tasks || 0;
     if (q.type === 'minutes') return minutes;
     if (q.type === 'habits') return day.habits || 0;
+    if (q.type === 'subtasks') return day.subtasks || 0;
+    if (q.type === 'overdue') return day.overdueCleared || 0;
+    if (q.type === 'due_today') return day.dueTodayDone || 0;
+    if (q.type === 'estimate') return day.withinEstimate || 0;
+    if (q.type === 'focus') return maxTaskMinutes || 0;
+    if (q.type === 'combo') return day.maxCombo || 0;
     return day.amTasks || 0;
   }
-  function renderQuests(quests, day, minutes, today) {
+  function renderQuests(quests, day, minutes, maxTaskMinutes, today) {
     const list = $('questList');
     list.replaceChildren();
     if (!quests || quests.day !== today) {
@@ -426,15 +456,16 @@
     let done = 0;
     for (const q of quests.list) {
       if (q.done) done++;
-      const prog = Math.min(q.target, questProgress(q, day, minutes));
+      const prog = Math.min(q.target, questProgress(q, day, minutes, maxTaskMinutes));
       const row = el('div', 'quest' + (q.done ? ' done' : ''));
       const top = el('div', 'row');
-      const left = el('div');
+      const left = el('div', 'qleft');
       left.appendChild(icon(q.done ? 'check_circle' : 'flag'));
-      left.appendChild(el('span', 'qtext', questText(q)));
+      if (q.tier && TIER_LABELS[q.tier]) left.appendChild(el('span', 'qtier ' + q.tier, TIER_LABELS[q.tier]));
       top.appendChild(left);
-      top.appendChild(el('div', 'muted', q.done ? 'Done' : prog + ' / ' + q.target + ' · +' + q.xp + ' XP'));
+      top.appendChild(el('div', 'muted qmeta', q.done ? 'Done · +' + q.xp + ' XP' : prog + ' / ' + q.target + ' · +' + q.xp + ' XP'));
       row.appendChild(top);
+      row.appendChild(el('div', 'qtext', questText(q)));
       const bar = el('div', 'bar');
       const fill = el('div', 'fill' + (q.done ? ' good' : ''));
       fill.style.width = Math.min(100, (prog / q.target) * 100) + '%';
@@ -443,8 +474,8 @@
       list.appendChild(row);
     }
     $('questCount').textContent = quests.bonusPaid
-      ? 'All done, bonus earned'
-      : done + ' / ' + quests.list.length + ' · bonus when all done';
+      ? 'All done · +15 XP bonus'
+      : done + ' / ' + quests.list.length + ' · +15 XP when all done';
   }
 
   function renderWeek(days, today) {
@@ -509,7 +540,9 @@
       });
       const settings = await loadJson('settings', DEFAULT_SETTINGS);
       const appState = await PluginAPI.getAppState();
-      const minutes = minutesOn(Object.values(appState.tasks || {}), today);
+      const allTasks = Object.values(appState.tasks || {});
+      const minutes = minutesOn(allTasks, today);
+      const maxTaskMinutes = maxTaskMinutesOn(allTasks, today);
       const habits = Object.values(appState.simpleCounters || {}).filter((c) => c && c.isEnabled);
       const day = (state.days && state.days[today]) || { xp: 0, lost: 0, tasks: 0, goalMet: false };
 
@@ -574,7 +607,7 @@
       }
       renderHabits(habits, today);
       renderWeek(state.days || {}, today);
-      renderQuests(state.quests, day, minutes, today);
+      renderQuests(state.quests, day, minutes, maxTaskMinutes, today);
       renderBadges(state.badges || {});
 
       if (!formReady) {

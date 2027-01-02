@@ -33,7 +33,7 @@
     OVERDUE_PENALTY: 10,
     HABIT: 10,
     HABIT_WEEK_BONUS: 20, // extra XP on every 7th day of a habit streak
-    HABIT_MISS: 10,
+    HABIT_MISS: 5,
   };
 
   const DEFAULT_SETTINGS = {
@@ -227,6 +227,7 @@
       quests: null,
       combo: null,
       awardedAm: {},
+      awardedFlags: {},
     };
     try {
       const raw = await PluginAPI.loadSyncedData(STATE_KEY);
@@ -265,7 +266,7 @@
     const undoCutoff = addDays(today, -(undoDays === undefined ? UNDO_WINDOW_DAYS : undoDays));
     pruneMap(state.awarded, undoCutoff);
     pruneMap(state.habitAwarded, undoCutoff);
-    for (const [xpMap, dayMap] of [[state.awardedXp, state.awarded], [state.habitAwardedXp, state.habitAwarded], [state.awardedAm, state.awarded]]) {
+    for (const [xpMap, dayMap] of [[state.awardedXp, state.awarded], [state.habitAwardedXp, state.habitAwarded], [state.awardedAm, state.awarded], [state.awardedFlags, state.awarded]]) {
       for (const k of Object.keys(xpMap || {})) {
         if (!dayMap[k]) delete xpMap[k];
       }
@@ -329,6 +330,16 @@
     return Math.floor(ms / 60000);
   }
 
+  function maxTaskMinutesOn(tasks, dayStr) {
+    let maxMs = 0;
+    for (const t of tasks) {
+      if (t.subTaskIds && t.subTaskIds.length) continue;
+      const v = t.timeSpentOnDay && t.timeSpentOnDay[dayStr];
+      if (v && v > maxMs) maxMs = v;
+    }
+    return Math.floor(maxMs / 60000);
+  }
+
   function goalProgress(settings, entry, minutes) {
     if (settings.goalType === 'xp') return entry.xp;
     if (settings.goalType === 'minutes') return minutes;
@@ -376,6 +387,7 @@
       let xp = isSub ? XP.SUBTASK : XP.TASK;
       parts.push(isSub ? 'subtask' : 'task');
 
+      const withinEst = !isParent && task.timeEstimate > 0 && task.timeSpent > 0 && task.timeSpent <= task.timeEstimate;
       if (!isParent) {
         const minutes = Math.floor((task.timeSpent || 0) / 60000);
         const timeXp = Math.min(XP.TIME_CAP, Math.floor(minutes / 5) * XP.PER_5_MIN);
@@ -383,7 +395,7 @@
           xp += timeXp;
           parts.push(minutes + ' min tracked');
         }
-        if (task.timeEstimate > 0 && task.timeSpent > 0 && task.timeSpent <= task.timeEstimate) {
+        if (withinEst) {
           xp += XP.WITHIN_ESTIMATE;
           parts.push('within estimate');
         }
@@ -391,7 +403,9 @@
 
       const nowMs = Date.now();
       const due = taskDueInfo(task, day, nowMs);
-      if (due.hasDue && !due.plannedOverdue && !due.deadlineOverdue && !s.penalized[taskId]) {
+      const isOverdue = due.plannedOverdue || due.deadlineOverdue;
+      const isDueToday = !isOverdue && (due.plannedDay === day.todayStr || due.deadlineDay === day.todayStr);
+      if (due.hasDue && !isOverdue && !s.penalized[taskId]) {
         xp += XP.BEFORE_DUE;
         parts.push('before due');
       }
@@ -409,6 +423,13 @@
       s.stats.tasks += 1;
       const hour = new Date().getHours();
       if (hour < 12) s.awardedAm[taskId] = true;
+      const flags = {};
+      if (isSub) flags.sub = true;
+      if (withinEst) flags.est = true;
+      if (isOverdue) flags.overdue = true;
+      if (isDueToday) flags.dueToday = true;
+      if (comboCount >= 2) flags.combo = comboCount;
+      if (Object.keys(flags).length) s.awardedFlags[taskId] = flags;
       if (hour < 9 && hour >= 4) s.stats.earlyBird = true;
       if (hour >= 22 || hour < 4) s.stats.nightOwl = true;
       s.totalXp += xp;
@@ -416,6 +437,11 @@
       e.xp += xp;
       e.tasks += 1;
       if (hour < 12) e.amTasks = (e.amTasks || 0) + 1;
+      if (isSub) e.subtasks = (e.subtasks || 0) + 1;
+      if (withinEst) e.withinEstimate = (e.withinEstimate || 0) + 1;
+      if (isOverdue) e.overdueCleared = (e.overdueCleared || 0) + 1;
+      if (isDueToday) e.dueTodayDone = (e.dueTodayDone || 0) + 1;
+      if (comboCount > (e.maxCombo || 0)) e.maxCombo = comboCount;
       const levelAfter = levelFromXp(s.totalXp);
 
       return { xp, parts, levelUp: levelAfter > levelBefore, level: levelAfter };
@@ -532,6 +558,7 @@
     const habitById = {};
     for (const c of enabledHabits(appState)) habitById[c.id] = c;
     const minutes = minutesTrackedOn(tasks, day.todayStr);
+    const maxTaskMinutes = maxTaskMinutesOn(tasks, day.todayStr);
 
     const result = await modifyState(async (s, d) => {
       const today = d.todayStr;
@@ -550,6 +577,17 @@
           if (isTask) e.tasks = Math.max(0, e.tasks - 1);
           else e.habits = Math.max(0, (e.habits || 0) - 1);
           if (isTask && s.awardedAm[taskId]) e.amTasks = Math.max(0, (e.amTasks || 0) - 1);
+          const flags = isTask && s.awardedFlags && s.awardedFlags[taskId];
+          if (flags) {
+            if (flags.sub) e.subtasks = Math.max(0, (e.subtasks || 0) - 1);
+            if (flags.est) e.withinEstimate = Math.max(0, (e.withinEstimate || 0) - 1);
+            if (flags.overdue) e.overdueCleared = Math.max(0, (e.overdueCleared || 0) - 1);
+            if (flags.dueToday) e.dueTodayDone = Math.max(0, (e.dueTodayDone || 0) - 1);
+            if (flags.combo && flags.combo >= (e.maxCombo || 0)) {
+              e.maxCombo = Math.max(0, (e.maxCombo || 0) - 1);
+            }
+          }
+          if (isTask && e.maxCombo && e.maxCombo > e.tasks) e.maxCombo = e.tasks;
         }
         if (isTask) s.stats.tasks = Math.max(0, s.stats.tasks - 1);
         // Undoing a task also steps the combo back, so toggling can't inflate it
@@ -564,6 +602,7 @@
         delete s.awarded[id];
         delete s.awardedXp[id];
         delete s.awardedAm[id];
+        if (s.awardedFlags) delete s.awardedFlags[id];
       }
 
       for (const key of Object.keys(s.habitAwarded)) {
@@ -582,7 +621,7 @@
       const qe = s.days[today];
       if (s.quests && s.quests.day === today && qe) {
         for (const q of s.quests.list) {
-          if (!q.done || questProgress(q, qe, minutes) >= q.target) continue;
+          if (!q.done || questProgress(q, qe, minutes, maxTaskMinutes) >= q.target) continue;
           q.done = false;
           const x = Math.min(s.totalXp, q.xp);
           s.totalXp -= x;
@@ -631,9 +670,40 @@
   }
 
   // ---------- daily quests ----------
-  const QUEST_XP = 15; // per quest
   const QUEST_ALL_BONUS = 15; // extra when all of the day's quests are done
-  const QUESTS_PER_DAY = 3;
+  const QUEST_TIERS = [
+    { tier: 'easy', xp: 10 },
+    { tier: 'core', xp: 15 },
+    { tier: 'stretch', xp: 25 },
+  ];
+  const QUEST_HISTORY_DAYS = 14;
+  const QUEST_MIN_HISTORY_DAYS = 3;
+
+  function clamp(n, lo, hi) {
+    return Math.max(lo, Math.min(hi, n));
+  }
+
+  function round5(n) {
+    return Math.max(5, Math.round(n / 5) * 5);
+  }
+
+  function median(nums) {
+    const sorted = nums.slice().sort((a, b) => a - b);
+    const mid = Math.floor(sorted.length / 2);
+    return sorted.length % 2 ? sorted[mid] : (sorted[mid - 1] + sorted[mid]) / 2;
+  }
+
+  function recentBaseline(days, today, field, fallback, minVal, maxVal) {
+    const cutoff = addDays(today, -QUEST_HISTORY_DAYS);
+    const vals = [];
+    for (const d of Object.keys(days || {})) {
+      if (d >= today || d < cutoff) continue;
+      const v = days[d] && days[d][field];
+      if (v > 0) vals.push(v);
+    }
+    const base = vals.length >= QUEST_MIN_HISTORY_DAYS ? median(vals) : fallback;
+    return clamp(base, minVal, maxVal);
+  }
 
   function seededRandom(str) {
     let h = 1779033703 ^ str.length;
@@ -651,56 +721,155 @@
     };
   }
 
-  function makeQuests(today, habitCount) {
-    const rnd = seededRandom(today);
-    const types = ['tasks', 'minutes', 'morning'];
-    if (habitCount > 0) types.push('habits');
-    for (let i = types.length - 1; i > 0; i--) {
-      const j = Math.floor(rnd() * (i + 1));
-      [types[i], types[j]] = [types[j], types[i]];
+  function questContext(tasks, day, nowMs, habitCount, state, settings) {
+    let overdueCount = 0;
+    let dueTodayCount = 0;
+    let estimateCount = 0;
+    let subtaskCount = 0;
+
+    for (const t of tasks || []) {
+      if (t.isDone) continue;
+      const isParent = !!(t.subTaskIds && t.subTaskIds.length);
+      if (t.parentId) subtaskCount++;
+      if (!isParent && t.timeEstimate > 0) estimateCount++;
+      const due = taskDueInfo(t, day, nowMs);
+      if (due.plannedOverdue || due.deadlineOverdue) overdueCount++;
+      else if (due.plannedDay === day.todayStr || due.deadlineDay === day.todayStr) dueTodayCount++;
     }
-    return types.slice(0, QUESTS_PER_DAY).map((type) => {
-      let target = 1;
-      if (type === 'tasks') target = [2, 3, 4][Math.floor(rnd() * 3)];
-      if (type === 'minutes') target = [20, 30, 45][Math.floor(rnd() * 3)];
-      if (type === 'habits') target = Math.min(habitCount, [1, 2][Math.floor(rnd() * 2)]);
-      return { type, target, xp: QUEST_XP, done: false };
+
+    const hour = new Date(nowMs).getHours();
+    const taskFallback = settings && settings.goalType === 'tasks' ? settings.goalTarget : 4;
+    const minFallback = settings && settings.goalType === 'minutes' ? settings.goalTarget : 40;
+    const prevList = state && state.quests && Array.isArray(state.quests.list) ? state.quests.list : [];
+
+    return {
+      allowMorning: hour < 11,
+      habitCount,
+      overdueCount,
+      dueTodayCount,
+      estimateCount,
+      subtaskCount,
+      taskBase: recentBaseline(state && state.days, day.todayStr, 'tasks', taskFallback, 2, 20),
+      minBase: recentBaseline(state && state.days, day.todayStr, 'minutes', minFallback, 20, 240),
+      prevTypes: new Set(prevList.map((q) => q.type)),
+    };
+  }
+
+  function questTarget(type, tier, ctx) {
+    if (type === 'morning') return 1;
+    if (type === 'subtasks') return tier === 'easy' ? 1 : Math.max(1, Math.min(ctx.subtaskCount, 2));
+    if (type === 'habits') return tier === 'easy' ? 1 : Math.max(1, Math.min(ctx.habitCount, 2));
+    if (type === 'overdue') return tier === 'easy' ? 1 : Math.max(1, Math.min(ctx.overdueCount, 2));
+    if (type === 'due_today') return tier === 'easy' ? 1 : Math.max(1, Math.min(ctx.dueTodayCount, 2));
+    if (type === 'estimate') return tier === 'stretch' ? Math.max(1, Math.min(ctx.estimateCount, 2)) : 1;
+    if (type === 'tasks') {
+      if (tier === 'easy') return clamp(Math.round(ctx.taskBase * 0.4), 1, 6);
+      if (tier === 'core') return clamp(Math.round(ctx.taskBase * 0.8), 2, 12);
+      return clamp(Math.round(ctx.taskBase * 1.2), 3, 18);
+    }
+    if (type === 'minutes') {
+      if (tier === 'easy') return clamp(round5(ctx.minBase * 0.45), 15, 60);
+      if (tier === 'core') return clamp(round5(ctx.minBase * 0.85), 25, 120);
+      return clamp(round5(ctx.minBase * 1.2), 40, 180);
+    }
+    if (type === 'focus') return clamp(round5(ctx.minBase * 0.6), 20, 45);
+    if (type === 'combo') return ctx.taskBase >= 8 ? 4 : 3;
+    return 1;
+  }
+
+  function makeQuests(today, ctx) {
+    const rnd = seededRandom(today);
+    const pools = {
+      easy: ['tasks', 'minutes'],
+      core: ['tasks', 'minutes'],
+      stretch: ['focus', 'combo', 'tasks', 'minutes'],
+    };
+    if (ctx.allowMorning) pools.easy.push('morning');
+    if (ctx.subtaskCount > 0) {
+      pools.easy.push('subtasks');
+      pools.core.push('subtasks');
+    }
+    if (ctx.habitCount > 0) {
+      pools.easy.push('habits');
+      pools.core.push('habits');
+    }
+    if (ctx.overdueCount > 0) {
+      pools.easy.push('overdue');
+      pools.core.push('overdue');
+    }
+    if (ctx.dueTodayCount > 0) {
+      pools.easy.push('due_today');
+      pools.core.push('due_today');
+    }
+    if (ctx.estimateCount > 0) {
+      pools.core.push('estimate');
+      pools.stretch.push('estimate');
+    }
+
+    const used = new Set();
+    return QUEST_TIERS.map(({ tier, xp }) => {
+      const available = pools[tier].filter((t) => !used.has(t));
+      const fresh = available.filter((t) => !ctx.prevTypes.has(t));
+      const pickFrom = fresh.length ? fresh : available;
+      const type = pickFrom[Math.floor(rnd() * pickFrom.length)];
+      used.add(type);
+      return { type, tier, target: questTarget(type, tier, ctx), xp, done: false };
     });
   }
 
   function questText(q) {
-    if (q.type === 'tasks') return 'Finish ' + q.target + ' tasks';
+    if (q.type === 'tasks') return 'Finish ' + q.target + (q.target === 1 ? ' task' : ' tasks');
     if (q.type === 'minutes') return 'Track ' + q.target + ' minutes';
     if (q.type === 'habits') return 'Complete ' + q.target + (q.target === 1 ? ' habit' : ' habits');
+    if (q.type === 'subtasks') return 'Finish ' + q.target + (q.target === 1 ? ' subtask' : ' subtasks');
+    if (q.type === 'overdue') return 'Clear ' + q.target + (q.target === 1 ? ' overdue task' : ' overdue tasks');
+    if (q.type === 'due_today') return 'Finish ' + q.target + (q.target === 1 ? ' task due today' : ' tasks due today');
+    if (q.type === 'estimate') return 'Finish ' + q.target + (q.target === 1 ? ' task within estimate' : ' tasks within estimate');
+    if (q.type === 'focus') return 'Track ' + q.target + ' min on one task';
+    if (q.type === 'combo') return 'Hit a ' + q.target + 'x task combo';
     return 'Finish a task before noon';
   }
 
-  function questProgress(q, e, minutes) {
+  function questProgress(q, e, minutes, maxTaskMinutes) {
     if (q.type === 'tasks') return e.tasks || 0;
     if (q.type === 'minutes') return minutes;
     if (q.type === 'habits') return e.habits || 0;
+    if (q.type === 'subtasks') return e.subtasks || 0;
+    if (q.type === 'overdue') return e.overdueCleared || 0;
+    if (q.type === 'due_today') return e.dueTodayDone || 0;
+    if (q.type === 'estimate') return e.withinEstimate || 0;
+    if (q.type === 'focus') return maxTaskMinutes || 0;
+    if (q.type === 'combo') return e.maxCombo || 0;
     return e.amTasks || 0;
   }
 
   async function evaluateQuests() {
+    const settings = await loadSettings();
     const day = await getDay();
     const tasks = await PluginAPI.getTasks();
     const minutes = minutesTrackedOn(tasks, day.todayStr);
+    const maxTaskMinutes = maxTaskMinutesOn(tasks, day.todayStr);
     const appState = await getAppStateSafe();
     const habitCount = enabledHabits(appState).length;
+    const nowMs = Date.now();
 
     const result = await modifyState(async (s, d) => {
       const today = d.todayStr;
       let changed = false;
       if (!s.quests || s.quests.day !== today) {
-        s.quests = { day: today, list: makeQuests(today, habitCount), bonusPaid: false };
+        const ctx = questContext(tasks, d, nowMs, habitCount, s, settings);
+        s.quests = { day: today, list: makeQuests(today, ctx), bonusPaid: false };
         changed = true;
       }
       const e = dayEntry(s, today);
+      if (minutes > 0 && e.minutes !== minutes) {
+        e.minutes = minutes;
+        changed = true;
+      }
       const done = [];
       let gained = 0;
       for (const q of s.quests.list) {
-        if (q.done || questProgress(q, e, minutes) < q.target) continue;
+        if (q.done || questProgress(q, e, minutes, maxTaskMinutes) < q.target) continue;
         q.done = true;
         gained += q.xp;
         done.push(questText(q));

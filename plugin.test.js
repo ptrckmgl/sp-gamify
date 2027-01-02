@@ -119,6 +119,9 @@ function createHarness(options = {}) {
     setTasks(nextTasks) {
       tasks = nextTasks;
     },
+    setAppState(nextAppState) {
+      appState = nextAppState;
+    },
     getState() {
       const raw = synced.get('state');
       return raw ? JSON.parse(raw) : null;
@@ -355,4 +358,322 @@ test('before-due bonus respects hard deadlineWithTime cutoff', async () => {
 
   const lateSnack = h.snacks.find((s) => s.msg.includes('before due'));
   assert.equal(lateSnack, undefined, 'should not award before-due bonus after deadlineWithTime has passed');
+});
+
+// ---------- Option B: Dynamic, Context-Aware, Adaptive Tiered Quests ----------
+
+test('daily quests generate 3 distinct types across easy (+10), core (+15), and stretch (+25) tiers', async () => {
+  const h = createHarness({
+    now: new Date(2026, 5, 10, 9, 0, 0),
+    state: { initialized: true, createdDay: '2026-05-01', totalXp: 0 },
+    tasks: [],
+  });
+
+  await h.start();
+
+  const quests = h.getState().quests;
+  assert.equal(quests.day, '2026-06-10');
+  assert.equal(quests.list.length, 3);
+  assert.deepEqual(
+    quests.list.map((q) => ({ tier: q.tier, xp: q.xp })),
+    [
+      { tier: 'easy', xp: 10 },
+      { tier: 'core', xp: 15 },
+      { tier: 'stretch', xp: 25 },
+    ]
+  );
+  const uniqueTypes = new Set(quests.list.map((q) => q.type));
+  assert.equal(uniqueTypes.size, 3, 'all 3 daily quests must have distinct types');
+});
+
+test('morning quest is excluded when quests are generated at or after 11:00 AM', async () => {
+  for (let day = 1; day <= 15; day++) {
+    const h = createHarness({
+      now: new Date(2026, 5, day, 11, 0, 0),
+      state: { initialized: true, createdDay: '2026-05-01', totalXp: 0 },
+      tasks: [],
+    });
+    await h.start();
+    const types = h.getState().quests.list.map((q) => q.type);
+    assert.ok(!types.includes('morning'), 'morning quest should not roll at 11:00 AM on day ' + day);
+  }
+});
+
+test('context-gated quests never roll when matching backlog items do not exist', async () => {
+  const contextOnly = new Set(['overdue', 'due_today', 'estimate', 'subtasks', 'habits']);
+  for (let day = 1; day <= 20; day++) {
+    const h = createHarness({
+      now: new Date(2026, 5, day, 14, 0, 0),
+      state: { initialized: true, createdDay: '2026-05-01', totalXp: 0 },
+      tasks: [{ id: 'plain', title: 'Plain task', isDone: false }],
+      appState: { tasks: {}, simpleCounters: {} },
+    });
+    await h.start();
+    const types = h.getState().quests.list.map((q) => q.type);
+    for (const t of types) {
+      assert.ok(!contextOnly.has(t), 'should not roll context quest "' + t + '" without matching open items');
+    }
+  }
+});
+
+test('context-gated quests become eligible across dates when matching open items exist', async () => {
+  const seen = new Set();
+  for (let day = 1; day <= 30; day++) {
+    const pad = (n) => String(n).padStart(2, '0');
+    const todayStr = '2026-06-' + pad(day);
+    const yesterdayStr = day === 1 ? '2026-05-31' : '2026-06-' + pad(day - 1);
+    const h = createHarness({
+      now: new Date(2026, 5, day, 9, 0, 0),
+      state: { initialized: true, createdDay: '2026-05-01', totalXp: 100 },
+      tasks: [
+        { id: 't-over', title: 'Overdue', isDone: false, dueDay: yesterdayStr },
+        { id: 't-due', title: 'Due today', isDone: false, dueDay: todayStr },
+        { id: 't-est', title: 'Estimated', isDone: false, timeEstimate: 30 * 60000 },
+        { id: 't-parent', title: 'Parent', isDone: false, subTaskIds: ['t-sub'] },
+        { id: 't-sub', title: 'Subtask', isDone: false, parentId: 't-parent' },
+      ],
+      appState: {
+        tasks: {},
+        simpleCounters: { h1: { id: 'h1', title: 'Walk', isEnabled: true, countOnDay: {} } },
+      },
+    });
+    await h.start();
+    for (const q of h.getState().quests.list) seen.add(q.type);
+  }
+
+  for (const expected of ['morning', 'overdue', 'due_today', 'estimate', 'subtasks', 'habits', 'focus', 'combo']) {
+    assert.ok(seen.has(expected), 'expected "' + expected + '" quest to appear across 30 days, saw: ' + [...seen].join(', '));
+  }
+});
+
+test('adaptive targets scale with 14-day median and ignore single outlier day', async () => {
+  const makeHistory = (tasksPerDay, minPerDay, outlier) => {
+    const days = {};
+    for (let i = 1; i <= 7; i++) {
+      const d = '2026-06-' + String(15 - i).padStart(2, '0');
+      days[d] = { xp: 50, lost: 0, tasks: i === 1 && outlier ? outlier : tasksPerDay, minutes: minPerDay, goalMet: true };
+    }
+    return days;
+  };
+
+  // Pick a date where tasks or minutes is rolled by forcing only tasks/minutes/focus/combo
+  // Collect targets across 10 days for light vs heavy users
+  const collectTargets = async (days, settings) => {
+    const found = { tasks: {}, minutes: {}, focus: [], combo: [] };
+    for (let d = 15; d <= 24; d++) {
+      const h = createHarness({
+        now: new Date(2026, 5, d, 14, 0, 0),
+        state: { initialized: true, createdDay: '2026-05-01', totalXp: 500, days },
+        settings,
+        tasks: [],
+      });
+      await h.start();
+      for (const q of h.getState().quests.list) {
+        if (q.type === 'tasks') found.tasks[q.tier] = q.target;
+        if (q.type === 'minutes') found.minutes[q.tier] = q.target;
+        if (q.type === 'focus') found.focus.push(q.target);
+        if (q.type === 'combo') found.combo.push(q.target);
+      }
+    }
+    return found;
+  };
+
+  const light = await collectTargets(makeHistory(3, 25, 40), { goalType: 'tasks', goalTarget: 5 });
+  const heavy = await collectTargets(makeHistory(12, 120, false), { goalType: 'tasks', goalTarget: 5 });
+
+  // Outlier of 40 tasks on one day must not distort light user's median (still 3)
+  const lightEasyOrCore = light.tasks.easy || light.tasks.core;
+  const heavyEasyOrCore = heavy.tasks.easy || heavy.tasks.core;
+  assert.ok(lightEasyOrCore && heavyEasyOrCore, 'expected tasks quests to appear for both profiles');
+  assert.ok(lightEasyOrCore <= 3, 'light user target should reflect median 3, not outlier 40; got ' + lightEasyOrCore);
+  assert.ok(heavyEasyOrCore >= 4, 'heavy user target should scale up from median 12; got ' + heavyEasyOrCore);
+
+  if (light.minutes.core && heavy.minutes.core) {
+    assert.ok(heavy.minutes.core > light.minutes.core, 'heavy tracker minutes target should exceed light tracker');
+  }
+  assert.ok(heavy.combo.every((t) => t === 4), 'high-volume user (median 12 tasks) should get 4x combo stretch');
+  assert.ok(light.combo.every((t) => t === 3), 'light user (median 3 tasks) should get 3x combo stretch');
+});
+
+test('new user without history falls back to goalTarget for adaptive scaling', async () => {
+  const seenCoreTasks = [];
+  for (let d = 1; d <= 12; d++) {
+    const h = createHarness({
+      now: new Date(2026, 5, d, 14, 0, 0),
+      state: { initialized: true, createdDay: '2026-06-01', totalXp: 0, days: {} },
+      settings: { goalType: 'tasks', goalTarget: 10 },
+      tasks: [],
+    });
+    await h.start();
+    const tq = h.getState().quests.list.find((q) => q.type === 'tasks' && q.tier === 'core');
+    if (tq) seenCoreTasks.push(tq.target);
+  }
+  assert.ok(seenCoreTasks.length > 0, 'expected core tasks quest to appear');
+  assert.ok(seenCoreTasks.every((t) => t >= 7 && t <= 10), 'core tasks target should scale from goalTarget=10, got ' + seenCoreTasks);
+});
+
+test('anti-repeat avoids yesterday quest types when other eligible types exist', async () => {
+  const yesterday = '2026-06-09';
+  const today = '2026-06-10';
+  const h = createHarness({
+    now: new Date(2026, 5, 10, 9, 0, 0),
+    state: {
+      initialized: true,
+      createdDay: '2026-05-01',
+      totalXp: 100,
+      quests: {
+        day: yesterday,
+        bonusPaid: true,
+        list: [
+          { type: 'morning', tier: 'easy', target: 1, xp: 10, done: true },
+          { type: 'tasks', tier: 'core', target: 4, xp: 15, done: true },
+          { type: 'focus', tier: 'stretch', target: 25, xp: 25, done: true },
+        ],
+      },
+    },
+    tasks: [
+      { id: 't-over', title: 'Overdue', isDone: false, dueDay: yesterday },
+      { id: 't-due', title: 'Due today', isDone: false, dueDay: today },
+      { id: 't-est', title: 'Estimated', isDone: false, timeEstimate: 20 * 60000 },
+      { id: 't-sub', title: 'Subtask', isDone: false, parentId: 'p1' },
+    ],
+  });
+
+  await h.start();
+
+  const todayTypes = h.getState().quests.list.map((q) => q.type);
+  assert.ok(!todayTypes.includes('morning'), 'should not repeat yesterday easy quest "morning"');
+  assert.ok(!todayTypes.includes('tasks'), 'should not repeat yesterday core quest "tasks"');
+  assert.ok(!todayTypes.includes('focus'), 'should not repeat yesterday stretch quest "focus"');
+});
+
+test('focus quest requires target minutes on a single leaf task, not split across tasks', async () => {
+  const today = '2026-06-10';
+  const h = createHarness({
+    now: new Date(2026, 5, 10, 15, 0, 0),
+    state: {
+      initialized: true,
+      createdDay: '2026-05-01',
+      totalXp: 0,
+      quests: {
+        day: today,
+        bonusPaid: false,
+        list: [
+          { type: 'tasks', tier: 'easy', target: 2, xp: 10, done: false },
+          { type: 'minutes', tier: 'core', target: 30, xp: 15, done: false },
+          { type: 'focus', tier: 'stretch', target: 25, xp: 25, done: false },
+        ],
+      },
+    },
+    tasks: [
+      { id: 't1', title: 'A', isDone: false, timeSpentOnDay: { [today]: 15 * 60000 } },
+      { id: 't2', title: 'B', isDone: false, timeSpentOnDay: { [today]: 15 * 60000 } },
+    ],
+  });
+
+  await h.start();
+  let state = h.getState();
+  assert.equal(state.quests.list[1].done, true, 'total 30 min across 2 tasks completes minutes quest');
+  assert.equal(state.quests.list[2].done, false, '15+15 min across 2 tasks must NOT complete 25 min single-task focus quest');
+
+  h.setTasks([
+    { id: 't1', title: 'A', isDone: false, timeSpentOnDay: { [today]: 25 * 60000 } },
+    { id: 't2', title: 'B', isDone: false, timeSpentOnDay: { [today]: 15 * 60000 } },
+  ]);
+  await h.runChecks();
+
+  state = h.getState();
+  assert.equal(state.quests.list[2].done, true, '25 min on single leaf task completes focus quest');
+  assert.equal(state.totalXp, 40, '15 XP (core minutes) + 25 XP (stretch focus)');
+});
+
+test('new quest types (subtasks, estimate, overdue, due_today, combo) complete, pay tiered XP + bonus, and revert on uncheck', async () => {
+  const today = '2026-06-10';
+  const yesterday = '2026-06-09';
+  const subTask = { id: 'sub1', title: 'Sub', isDone: true, parentId: 'p1' };
+  const estDueTask = {
+    id: 'est1',
+    title: 'Est + Due',
+    isDone: true,
+    dueDay: today,
+    timeEstimate: 30 * 60000,
+    timeSpent: 20 * 60000,
+  };
+  const overdueTask = { id: 'over1', title: 'Overdue', isDone: true, dueDay: yesterday };
+
+  const h = createHarness({
+    now: new Date(2026, 5, 10, 14, 0, 0),
+    state: {
+      initialized: true,
+      createdDay: '2026-05-01',
+      totalXp: 0,
+      quests: {
+        day: today,
+        bonusPaid: false,
+        list: [
+          { type: 'subtasks', tier: 'easy', target: 1, xp: 10, done: false },
+          { type: 'estimate', tier: 'core', target: 1, xp: 15, done: false },
+          { type: 'combo', tier: 'stretch', target: 3, xp: 25, done: false },
+        ],
+      },
+    },
+    tasks: [subTask, estDueTask, overdueTask],
+    appState: { tasks: {}, simpleCounters: {} },
+  });
+
+  await h.start();
+  await h.triggerTaskComplete(subTask);
+  await h.triggerTaskComplete(estDueTask);
+  await h.triggerTaskComplete(overdueTask);
+
+  let state = h.getState();
+  assert.equal(state.days[today].subtasks, 1);
+  assert.equal(state.days[today].withinEstimate, 1);
+  assert.equal(state.days[today].dueTodayDone, 1);
+  assert.equal(state.days[today].overdueCleared, 1);
+  assert.equal(state.days[today].maxCombo, 3);
+  assert.deepEqual(state.quests.list.map((q) => q.done), [true, true, true]);
+  assert.equal(state.quests.bonusPaid, true, 'all-done bonus should be paid when all 3 tiered quests complete');
+
+  const xpBeforeUndo = state.totalXp;
+
+  // Uncheck the subtask and estimate task: subtasks, estimate, and combo quests should revert + bonus undone
+  subTask.isDone = false;
+  estDueTask.isDone = false;
+  await h.runChecks();
+
+  state = h.getState();
+  assert.equal(state.days[today].subtasks, 0);
+  assert.equal(state.days[today].withinEstimate, 0);
+  assert.equal(state.days[today].dueTodayDone, 0);
+  assert.deepEqual(state.quests.list.map((q) => q.done), [false, false, false]);
+  assert.equal(state.quests.bonusPaid, false);
+  assert.ok(state.totalXp < xpBeforeUndo, 'XP from unchecked tasks, reverted quests, and bonus should be deducted');
+});
+
+test('missing a habit deducts -5 XP per missed habit day', async () => {
+  const h = createHarness({
+    now: new Date(2026, 5, 10, 10, 0, 0),
+    state: {
+      initialized: true,
+      createdDay: '2026-06-01',
+      habitsSince: '2026-06-01',
+      habitCheckedThrough: '2026-06-08',
+      totalXp: 100,
+    },
+    tasks: [],
+    appState: {
+      tasks: {},
+      simpleCounters: {
+        h1: { id: 'h1', title: 'Gym', isEnabled: true, countOnDay: { '2026-06-08': 1 } },
+      },
+    },
+  });
+
+  await h.start();
+
+  const state = h.getState();
+  assert.equal(state.totalXp, 95, 'should deduct -5 XP for one missed habit day');
+  assert.equal(state.days['2026-06-10'].lost, 5);
+  assert.ok(h.snacks.some((s) => s.msg.includes('-5 XP: missed Gym')));
 });

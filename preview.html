@@ -40,19 +40,41 @@ const range = (a, b) => Array.from({ length: b - a + 1 }, (_, i) => a + i);
 
 function scenarioData(name) {
   const today = ds(new Date());
-  const tasks = { t1: { id: 't1', timeSpentOnDay: { [today]: 45 * 60000 } } };
+  const tasks = {
+    t1: { id: 't1', timeSpentOnDay: { [today]: 20 * 60000 } },
+    t2: { id: 't2', timeSpentOnDay: { [today]: 25 * 60000 } },
+  };
   const habits = {
     h1: { id: 'h1', title: 'Gym', isEnabled: true, countOnDay: counts([0, 1, 2, 4, 5]) },
     h2: { id: 'h2', title: 'Read 20 min', isEnabled: true, countOnDay: counts(range(1, 12)) },
     h3: { id: 'h3', title: 'Meditate', isEnabled: true, countOnDay: {} },
   };
+  const questPresets = {
+    fresh: { day: today, bonusPaid: false, list: [
+      { type: 'morning', tier: 'easy', target: 1, xp: 10, done: false },
+      { type: 'tasks', tier: 'core', target: 4, xp: 15, done: false },
+      { type: 'focus', tier: 'stretch', target: 25, xp: 25, done: false },
+    ] },
+    active: { day: today, bonusPaid: false, list: [
+      { type: 'due_today', tier: 'easy', target: 1, xp: 10, done: true },
+      { type: 'estimate', tier: 'core', target: 1, xp: 15, done: false },
+      { type: 'focus', tier: 'stretch', target: 30, xp: 25, done: false },
+    ] },
+    goal: { day: today, bonusPaid: true, list: [
+      { type: 'subtasks', tier: 'easy', target: 1, xp: 10, done: true },
+      { type: 'tasks', tier: 'core', target: 6, xp: 15, done: true },
+      { type: 'combo', tier: 'stretch', target: 3, xp: 25, done: true },
+    ] },
+    empty: { day: today, bonusPaid: false, list: [
+      { type: 'overdue', tier: 'easy', target: 1, xp: 10, done: false },
+      { type: 'minutes', tier: 'core', target: 35, xp: 15, done: true },
+      { type: 'combo', tier: 'stretch', target: 3, xp: 25, done: false },
+    ] },
+  };
   const state = (xp, streak, best, day) => ({
     totalXp: xp, streak, bestStreak: best, lastGoalDay: streak ? today : null,
     days: Object.assign({ [daysAgo(1)]: { xp: 55 }, [daysAgo(2)]: { xp: 120 }, [daysAgo(3)]: { xp: 0 }, [daysAgo(4)]: { xp: 80 }, [daysAgo(6)]: { xp: 30 } }, name === 'fresh' ? {} : {}, { [today]: day }),
-    quests: { day: today, bonusPaid: false, list: [
-      { type: 'tasks', target: 3, xp: 15, done: name === 'goal' },
-      { type: 'minutes', target: 30, xp: 15, done: false },
-      { type: 'habits', target: 2, xp: 15, done: false } ] },
+    quests: questPresets[name] || questPresets.active,
     combo: name === 'goal' ? { count: 4, lastAt: Date.now() } : null,
     freezes: name === 'goal' ? 2 : name === 'fresh' ? 0 : 1,
     badges: name === 'fresh' ? {} : name === 'goal'
@@ -63,11 +85,11 @@ function scenarioData(name) {
     case 'fresh':
       return { tasks: {}, habits, state: state(0, 0, 0, { xp: 0, lost: 0, tasks: 0, goalMet: false }) };
     case 'goal':
-      return { tasks, habits, state: state(1240, 21, 30, { xp: 140, lost: 0, tasks: 7, goalMet: true }) };
+      return { tasks, habits, state: state(1240, 21, 30, { xp: 140, lost: 0, tasks: 7, subtasks: 2, maxCombo: 4, goalMet: true }) };
     case 'empty':
-      return { tasks, habits: {}, state: state(180, 2, 4, { xp: 30, lost: 10, tasks: 2, goalMet: false }) };
+      return { tasks, habits: {}, state: state(180, 2, 4, { xp: 30, lost: 10, tasks: 2, maxCombo: 2, goalMet: false }) };
     default:
-      return { tasks, habits, state: state(130, 3, 5, { xp: 40, lost: 10, tasks: 3, goalMet: false }) };
+      return { tasks, habits, state: state(130, 3, 5, { xp: 40, lost: 10, tasks: 3, dueTodayDone: 1, goalMet: false }) };
   }
 }
 
